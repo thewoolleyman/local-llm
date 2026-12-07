@@ -65,3 +65,13 @@ from `~/.config/local-llm/offline-api-key` (generated on first use, mode
   `--no-daemon` is required because a shared app-server daemon would ignore
   per-process provider overrides.
 - Pi is not wired to the offline server yet.
+
+## Verification
+
+2026-12-07 on `macbook-air` with Qwen3-4B-Instruct-2507 Q4_K_M (~7 GiB
+resident at 64K ctx): `claude-local-llm-offline -p --max-turns 1 'Reply with
+exactly: pong'` returned `pong` in 10.6 s including cold server start;
+`codex-local-llm-offline --ask-for-approval never --sandbox read-only exec
+'Reply with exactly the word: pong'` returned `pong` in 19 s against the
+already-running server. The server correctly stayed up while another offline
+session was still registered.
