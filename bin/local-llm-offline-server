@@ -1,0 +1,154 @@
+#!/bin/bash
+# Manages an on-device llama-server for offline use (no Tailscale, no fleet
+# router, no internet). It binds only to loopback and serves one GGUF model
+# under a stable alias. Used by bin/claude-local-llm-offline; also usable
+# directly:
+#
+#   local-llm-offline-server start|stop|restart|status|ensure|logs
+#
+# `ensure` starts the server only if it is not already healthy, then waits for
+# the model to finish loading. Overrides (all optional):
+#
+#   LOCAL_LLM_OFFLINE_MODEL_FILE  GGUF path (default: Qwen3-Coder-30B-A3B Q4_K_M if present, else Qwen3-4B-Instruct-2507 Q4_K_M,
+#                                 under ~/.local/share/local-llm/models)
+#   LOCAL_LLM_OFFLINE_ALIAS       API model ID (default: local/qwen3-coder-30b-a3b or local/qwen3-4b-instruct)
+#   LOCAL_LLM_OFFLINE_PORT        loopback port (default: 8090)
+#   LOCAL_LLM_OFFLINE_CTX         context tokens (default: 65536)
+#   LOCAL_LLM_OFFLINE_KV_TYPE     KV cache type (default: q8_0)
+#   LOCAL_LLM_OFFLINE_EXTRA_ARGS  extra llama-server args (word-split)
+set -euo pipefail
+
+SOURCE_PATH="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE_PATH" ]; do
+  SOURCE_DIR="$(cd -P "$(dirname "$SOURCE_PATH")" && pwd)"
+  SOURCE_PATH="$(readlink "$SOURCE_PATH")"
+  case "$SOURCE_PATH" in
+    /*) ;;
+    *) SOURCE_PATH="$SOURCE_DIR/$SOURCE_PATH" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE_PATH")" && pwd)"
+# shellcheck source=bin/lib/local-llm-offline-common.sh
+source "$SCRIPT_DIR/lib/local-llm-offline-common.sh"
+
+usage() {
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+server_pid() {
+  local pid
+  [ -f "$LOCAL_LLM_OFFLINE_PID_FILE" ] || return 1
+  pid="$(cat "$LOCAL_LLM_OFFLINE_PID_FILE")"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  # Guard against PID reuse: the process must still be llama-server.
+  ps -p "$pid" -o comm= 2>/dev/null | grep -q llama-server || return 1
+  echo "$pid"
+}
+
+start_server() {
+  local llama_server pid
+  if local_llm_offline_healthy; then
+    echo "offline server already healthy at $(local_llm_offline_base_url)"
+    return 0
+  fi
+  if pid="$(server_pid)"; then
+    echo "offline server process $pid exists; waiting for it to finish loading"
+    wait_healthy "$pid"
+    return
+  fi
+  llama_server="$(command -v llama-server || true)"
+  if [ -z "$llama_server" ]; then
+    echo "error: llama-server not found (brew \"llama.cpp\" in ~/Brewfile)" >&2
+    exit 1
+  fi
+  if [ ! -f "$LOCAL_LLM_OFFLINE_MODEL_FILE" ]; then
+    echo "error: offline model not found: $LOCAL_LLM_OFFLINE_MODEL_FILE" >&2
+    echo "  download it while online; see deploy/offline/README.md" >&2
+    exit 1
+  fi
+  if lsof -nP -iTCP:"$LOCAL_LLM_OFFLINE_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "error: port $LOCAL_LLM_OFFLINE_PORT is in use by another process" >&2
+    exit 1
+  fi
+  local_llm_offline_require_key
+  mkdir -p "$(dirname "$LOCAL_LLM_OFFLINE_LOG")"
+
+  # shellcheck disable=SC2086 # LOCAL_LLM_OFFLINE_EXTRA_ARGS is word-split on purpose
+  nohup "$llama_server" \
+    --api-key-file "$LOCAL_LLM_OFFLINE_API_KEY_FILE" \
+    --model "$LOCAL_LLM_OFFLINE_MODEL_FILE" \
+    --alias "$LOCAL_LLM_OFFLINE_ALIAS" \
+    --host 127.0.0.1 --port "$LOCAL_LLM_OFFLINE_PORT" \
+    --ctx-size "$LOCAL_LLM_OFFLINE_CTX" --parallel 1 \
+    --cache-type-k "$LOCAL_LLM_OFFLINE_KV_TYPE" \
+    --cache-type-v "$LOCAL_LLM_OFFLINE_KV_TYPE" \
+    --flash-attn on --jinja --n-gpu-layers 999 --cache-ram 2048 \
+    --offline \
+    ${LOCAL_LLM_OFFLINE_EXTRA_ARGS:-} \
+    >>"$LOCAL_LLM_OFFLINE_LOG" 2>&1 </dev/null &
+  pid=$!
+  echo "$pid" >"$LOCAL_LLM_OFFLINE_PID_FILE"
+  echo "started offline llama-server (pid $pid); loading model..." >&2
+  wait_healthy "$pid"
+}
+
+wait_healthy() {
+  local pid="$1" waited=0 timeout="${LOCAL_LLM_OFFLINE_START_TIMEOUT:-300}"
+  while ! local_llm_offline_healthy; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "error: offline llama-server exited during startup; last log lines:" >&2
+      tail -20 "$LOCAL_LLM_OFFLINE_LOG" >&2
+      rm -f "$LOCAL_LLM_OFFLINE_PID_FILE"
+      exit 1
+    fi
+    if [ "$waited" -ge "$timeout" ]; then
+      echo "error: offline llama-server not healthy after ${timeout}s; see $LOCAL_LLM_OFFLINE_LOG" >&2
+      exit 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  echo "offline server ready at $(local_llm_offline_base_url) (model $LOCAL_LLM_OFFLINE_ALIAS)" >&2
+}
+
+stop_server() {
+  local pid
+  if ! pid="$(server_pid)"; then
+    rm -f "$LOCAL_LLM_OFFLINE_PID_FILE"
+    echo "offline server not running"
+    return 0
+  fi
+  kill "$pid"
+  for _ in $(seq 1 30); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
+  rm -f "$LOCAL_LLM_OFFLINE_PID_FILE"
+  echo "offline server stopped (pid $pid)"
+}
+
+status_server() {
+  local pid
+  if pid="$(server_pid)"; then
+    if local_llm_offline_healthy; then
+      echo "running (pid $pid), healthy at $(local_llm_offline_base_url), model $LOCAL_LLM_OFFLINE_ALIAS"
+    else
+      echo "running (pid $pid), not yet healthy (loading?)"
+    fi
+    ps -o pid=,rss= -p "$pid" | awk '{printf "  resident memory: %.1f GiB\n", $2/1048576}'
+  else
+    echo "not running"
+    return 3
+  fi
+}
+
+case "${1:-}" in
+  start | ensure) start_server ;;
+  stop) stop_server ;;
+  restart) stop_server; start_server ;;
+  status) status_server ;;
+  logs) tail -n "${2:-50}" "$LOCAL_LLM_OFFLINE_LOG" ;;
+  -h | --help | help | "") usage ;;
+  *) echo "error: unknown command: $1" >&2; usage >&2; exit 2 ;;
+esac

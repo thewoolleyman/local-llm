@@ -71,4 +71,13 @@ cat > "$PI_CODING_AGENT_DIR/models.json" <<EOF
 EOF
 
 export PI_CODING_AGENT_DIR
-exec pi --provider local-llm "$@"
+
+# Pi 1.x rejects --provider without --model ("--provider requires --model").
+# Supply an initial fleet model only when the caller did not choose one; Pi's
+# picker/cycling still switches between all fleet models afterwards.
+for arg in "$@"; do
+  case "$arg" in
+    --model|--model=*) exec pi --provider local-llm "$@" ;;
+  esac
+done
+exec pi --provider local-llm --model "${PI_LOCAL_MODEL:-macmini/qwen3-coder-next}" "$@"

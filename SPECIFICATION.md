@@ -288,6 +288,12 @@ selectable; the picker shows estimated overflow and a prompt hook blocks
 already-oversized conversations until the user compacts or starts fresh.
 The session is not capped at the smallest model's window.
 
+For a client with no network at all (no tailnet), use the separate
+`bin/claude-local-llm-offline` / `bin/codex-local-llm-offline` wrappers and
+`bin/local-llm-offline-server`, which run a loopback-only `llama-server` on
+the client itself; see [offline setup](deploy/offline/README.md). They do
+not use the fleet router.
+
 The supported entry points are:
 
 - `bin/claude-local-llm`

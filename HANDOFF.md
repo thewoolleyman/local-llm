@@ -6,6 +6,15 @@ deployed design and verification evidence.
 
 ## Status at a glance
 
+2026-12-07: `macbook-air` (M5, 32 GB) is a fleet client (router key,
+Codex `local-llm` profile, Claude/Codex/Pi router wrappers verified with
+`pong`) and also runs fully offline via `bin/claude-local-llm-offline` and
+`bin/codex-local-llm-offline` against an on-device loopback `llama-server`
+([offline setup](deploy/offline/README.md)). Pi 1.x needs `--model` with
+`--provider`; `bin/pi-local-llm` now supplies a default. The 18.6 GB
+Qwen3-Coder-30B-A3B download on the Air is partial (resume with `curl -C -`);
+Qwen3-4B-Instruct-2507 is the current offline model there.
+
 2026-10-25: OpenAI Sol can run inside the full Claude Code harness through
 `bin/claude-openai` and CLIProxyAPI v8.0.42 on `127.0.0.1:8317`, using this
 VPS's existing ChatGPT credential. Both `gpt-6.1-sol` (default, 500K context)

@@ -1,0 +1,86 @@
+#!/bin/bash
+# Runs Claude Code against an on-device model with no network at all: no
+# Tailscale, no fleet router, no Anthropic API. It starts (if needed) a
+# loopback-only llama-server via bin/local-llm-offline-server, points Claude
+# Code's Anthropic Messages transport at it, and stops the server again when
+# the last offline Claude session exits (unless it was already running, or
+# LOCAL_LLM_OFFLINE_KEEP_SERVER=1).
+#
+# All arguments pass through to `claude`, e.g.:
+#   claude-local-llm-offline
+#   claude-local-llm-offline -p 'Explain this repository'
+#
+# Server overrides: see bin/local-llm-offline-server. MCP is off by default
+# (remote MCP servers cannot work offline); set CLAUDE_LOCAL_LLM_DISABLE_MCP=0
+# to load ~/.claude.json's MCP servers anyway.
+set -euo pipefail
+
+SOURCE_PATH="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE_PATH" ]; do
+  SOURCE_DIR="$(cd -P "$(dirname "$SOURCE_PATH")" && pwd)"
+  SOURCE_PATH="$(readlink "$SOURCE_PATH")"
+  case "$SOURCE_PATH" in
+    /*) ;;
+    *) SOURCE_PATH="$SOURCE_DIR/$SOURCE_PATH" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE_PATH")" && pwd)"
+# Durable record of the launching wrapper for supervisors (see claude-local-llm).
+export LIVESPEC_LOCAL_LLM_WRAPPER="$SCRIPT_DIR/${SOURCE_PATH##*/}"
+# shellcheck source=bin/lib/local-llm-offline-common.sh
+source "$SCRIPT_DIR/lib/local-llm-offline-common.sh"
+
+if ! command -v claude >/dev/null 2>&1; then
+  echo "error: claude is not installed / not on PATH" >&2
+  exit 1
+fi
+
+local_llm_offline_session_begin "$SCRIPT_DIR"
+
+# --- Claude Code environment ------------------------------------------------
+local_llm_offline_require_key
+model="${CLAUDE_LOCAL_MODEL:-$LOCAL_LLM_OFFLINE_ALIAS}"
+
+# Claude Code appends /v1/messages; llama-server serves it natively.
+export ANTHROPIC_BASE_URL
+ANTHROPIC_BASE_URL="$(local_llm_offline_base_url)"
+export ANTHROPIC_AUTH_TOKEN="$LOCAL_LLM_OFFLINE_API_KEY"
+export ANTHROPIC_MODEL="$model"
+export ANTHROPIC_SMALL_FAST_MODEL="$model"
+# Every built-in alias resolves to the one local model, so nothing in Claude
+# Code (picker, subagents, background tasks) can request a model that is not
+# loaded.
+for tier in OPUS SONNET HAIKU; do
+  export "ANTHROPIC_DEFAULT_${tier}_MODEL=$model"
+  export "ANTHROPIC_DEFAULT_${tier}_MODEL_NAME=Offline local ($model)"
+  export "ANTHROPIC_DEFAULT_${tier}_MODEL_DESCRIPTION=On-device llama-server, no network"
+done
+export ANTHROPIC_CUSTOM_MODEL_OPTION="$model"
+export ANTHROPIC_CUSTOM_MODEL_OPTION_NAME="Offline local ($model)"
+export ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION="On-device llama-server, no network"
+export CLAUDE_CODE_DISABLE_1M_CONTEXT=1
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-$LOCAL_LLM_OFFLINE_CTX}"
+
+# No credential or cloud provider may route this process off the machine, and
+# Claude Code's own telemetry/update/feedback traffic is disabled.
+unset ANTHROPIC_API_KEY
+unset ANTHROPIC_BEDROCK_BASE_URL ANTHROPIC_VERTEX_BASE_URL
+unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export DISABLE_AUTOUPDATER=1
+
+# The shared apiKeyHelper prints LOCAL_LLM_ROUTER_API_KEY when it is set, so
+# point it at the offline key. --bare skips the login-Keychain OAuth read.
+export LOCAL_LLM_ROUTER_API_KEY="$LOCAL_LLM_OFFLINE_API_KEY"
+export LOCAL_LLM_ROUTER_API_KEY_FILE="$LOCAL_LLM_OFFLINE_API_KEY_FILE"
+claude_settings_json='{"apiKeyHelper":"'"$SCRIPT_DIR"'/claude-local-llm-api-key-helper"}'
+
+# Not `exec`: this process must survive to stop the server afterwards.
+if [ "${CLAUDE_LOCAL_LLM_DISABLE_MCP:-1}" = 0 ] \
+  && [ -f "${CLAUDE_LOCAL_LLM_MCP_CONFIG:-$HOME/.claude.json}" ]; then
+  claude --bare --settings "$claude_settings_json" \
+    --mcp-config "${CLAUDE_LOCAL_LLM_MCP_CONFIG:-$HOME/.claude.json}" "$@"
+else
+  claude --bare --settings "$claude_settings_json" \
+    --strict-mcp-config --mcp-config '{"mcpServers":{}}' "$@"
+fi

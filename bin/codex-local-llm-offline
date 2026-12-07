@@ -1,0 +1,76 @@
+#!/bin/bash
+# Runs Codex against an on-device model with no network at all: no Tailscale,
+# no fleet router, no OpenAI. It starts (if needed) the loopback-only
+# llama-server via bin/local-llm-offline-server and selects it through
+# process-only `-c` overrides, so ~/.codex/config.toml and the normal OpenAI
+# default are untouched. The server is stopped when the last offline client
+# exits (see local_llm_offline_session_begin).
+#
+# All arguments pass through to `codex`, e.g.:
+#   codex-local-llm-offline
+#   codex-local-llm-offline exec 'Explain this repository'
+set -euo pipefail
+
+SOURCE_PATH="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE_PATH" ]; do
+  SOURCE_DIR="$(cd -P "$(dirname "$SOURCE_PATH")" && pwd)"
+  SOURCE_PATH="$(readlink "$SOURCE_PATH")"
+  case "$SOURCE_PATH" in
+    /*) ;;
+    *) SOURCE_PATH="$SOURCE_DIR/$SOURCE_PATH" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE_PATH")" && pwd)"
+REPO_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd)"
+# Durable record of the launching wrapper for supervisors (see claude-local-llm).
+export LIVESPEC_LOCAL_LLM_WRAPPER="$SCRIPT_DIR/${SOURCE_PATH##*/}"
+# shellcheck source=bin/lib/local-llm-offline-common.sh
+source "$SCRIPT_DIR/lib/local-llm-offline-common.sh"
+
+if ! command -v codex >/dev/null 2>&1; then
+  echo "error: codex is not installed / not on PATH" >&2
+  exit 1
+fi
+
+local_llm_offline_require_key
+local_llm_offline_session_begin "$SCRIPT_DIR"
+
+model="${CODEX_LOCAL_MODEL:-$LOCAL_LLM_OFFLINE_ALIAS}"
+
+# Codex needs model metadata for an unknown slug. Derive a one-model catalog
+# from the checked-in fleet catalog, renamed to the offline alias and sized to
+# the offline server's context.
+catalog="$LOCAL_LLM_OFFLINE_STATE_DIR/codex-model-catalog.json"
+python3 - "$REPO_DIR/codex-metadata/local-router-model-catalog.json" \
+  "$catalog" "$model" "$LOCAL_LLM_OFFLINE_CTX" <<'PY'
+import json, sys
+src, dst, slug, ctx = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+entry = json.load(open(src))["models"][0]
+entry.update(
+    slug=slug,
+    display_name=f"Offline local ({slug})",
+    description="On-device llama-server on 127.0.0.1; no network.",
+    priority=1,
+    context_window=ctx,
+    max_context_window=ctx,
+)
+json.dump({"models": [entry]}, open(dst, "w"), indent=1)
+PY
+
+provider=local-llm-offline
+# Not `exec`: this process must survive to stop the server afterwards.
+# --no-daemon: a shared app-server daemon would ignore these per-process
+# provider/catalog overrides.
+codex --no-daemon \
+  -c "model_provider=\"$provider\"" \
+  -c "model=\"$model\"" \
+  -c "model_catalog_json=\"$catalog\"" \
+  -c "model_reasoning_effort=\"medium\"" \
+  -c "check_for_update_on_startup=false" \
+  -c "model_providers.$provider.name=\"Offline on-device llama-server\"" \
+  -c "model_providers.$provider.base_url=\"$(local_llm_offline_base_url)/v1\"" \
+  -c "model_providers.$provider.wire_api=\"responses\"" \
+  -c "model_providers.$provider.auth.command=\"cat\"" \
+  -c "model_providers.$provider.auth.args=[\"$LOCAL_LLM_OFFLINE_API_KEY_FILE\"]" \
+  -c "model_providers.$provider.auth.timeout_ms=1000" \
+  "$@"
